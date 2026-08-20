@@ -4,17 +4,17 @@ import {
   UnitState,
   angleDiff,
   balance,
-  clampToOval,
   distance,
+  computeAttackDamage,
   getChassis,
   getDefaultObstacles,
   getFireIntervalSec,
   getHitboxRadius,
   getMoveSpeedPxPerSec,
-  getWeaponDamage,
   getWeaponRange,
   hasLineOfSight,
-  randomOvalPoint,
+  isNavigablePoint,
+  pickClearSpawn,
   type ChassisId,
   type JoinOptions,
   type ObstacleRect,
@@ -27,11 +27,20 @@ import {
 import {
   computeAiIntent,
   createAiRuntime,
+  initRevengeAi,
+  isBerserkUltActive,
+  noticeMovement,
   onCowardShotFired,
+  recordAiDamage,
   refreshTargetIfNeeded,
   updateAiPhase,
   type AiRuntime,
 } from '../simulation/aiController.js';
+import {
+  absorbShieldDamage,
+  consumeSniperUlt,
+  tickBotAbilities,
+} from '../simulation/botAbilities.js';
 import { applySteeredMovement } from '../simulation/movement.js';
 import { BOT_COUNT, botSessionId, createBotBuild } from '../simulation/bots.js';
 
@@ -86,7 +95,12 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
 
   private spawnUnit(sessionId: string, build: PlayerBuild) {
     const chassis = getChassis(build.chassisId);
-    const spawn = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
+    const spawn = pickClearSpawn(
+      this.state.arenaWidth,
+      this.state.arenaHeight,
+      chassis.hitboxRadiusPx,
+      this.obstacles,
+    );
 
     const unit = new UnitState();
     unit.sessionId = sessionId;
@@ -104,6 +118,7 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     unit.respawnInSec = 0;
     unit.streak = 0;
     unit.lastFireAt = 0;
+    unit.aiMood = '';
 
     this.state.units.set(sessionId, unit);
     this.runtimes.set(sessionId, {
@@ -142,52 +157,68 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
         unit,
         unitList,
         dt,
+        now,
+        this.obstacles,
       );
 
-      if (targetUnit) {
-        const target = this.state.units.get(targetUnit.sessionId);
-        if (!target?.alive) continue;
+      const target = targetUnit ? this.state.units.get(targetUnit.sessionId) : null;
+      const los = !!(
+        target?.alive &&
+        hasLineOfSight(unit.x, unit.y, target.x, target.y, this.obstacles)
+      );
 
-        const los = hasLineOfSight(
+      if (target?.alive) {
+        tickBotAbilities(sessionId, unit, runtime.ai, runtime, los ? target : null, now);
+        updateAiPhase(runtime.ai, unit, targetUnit!, unitList, dt, los, now, this.obstacles);
+
+        if (runtime.ai.phase === 'ult_charge' && runtime.ai.phaseTimer <= 0) {
+          this.detonateKamikaze(sessionId, unit);
+          continue;
+        }
+      }
+
+      const intent = computeAiIntent(
+        runtime.ai,
+        unit,
+        target?.alive ? targetUnit! : null,
+        unitList,
+        now,
+        this.obstacles,
+      );
+      let speed = getMoveSpeedPxPerSec(unit.chassisId as ChassisId);
+      if (unit.overloaded) {
+        speed *= 1 + balance.timings.overload.speedBonus;
+      }
+      if (runtime.ai.phase === 'ult_panic') {
+        speed *= 1 + balance.ults.coward.speedBonus;
+      }
+
+      applySteeredMovement(
+        unit,
+        intent.navGoalX,
+        intent.navGoalY,
+        intent.aimAngle,
+        speed,
+        intent.moveSpeedMul,
+        dt,
+        this.obstacles,
+        this.state.arenaWidth,
+        this.state.arenaHeight,
+      );
+
+      noticeMovement(runtime.ai, unit, dt, this.obstacles);
+
+      unit.aiMood = runtime.ai.moodLabel;
+
+      if (target?.alive) {
+        const fireLos = hasLineOfSight(
           unit.x,
           unit.y,
           target.x,
           target.y,
           this.obstacles,
         );
-
-        updateAiPhase(runtime.ai, unit, targetUnit, unitList, dt, los);
-
-        const intent = computeAiIntent(runtime.ai, unit, targetUnit, unitList);
-        let speed = getMoveSpeedPxPerSec(unit.chassisId as ChassisId);
-        if (unit.overloaded) {
-          speed *= 1 + balance.timings.overload.speedBonus;
-        }
-
-        applySteeredMovement(
-          unit,
-          intent.navGoalX,
-          intent.navGoalY,
-          intent.aimAngle,
-          speed,
-          intent.moveSpeedMul,
-          dt,
-          this.obstacles,
-          this.state.arenaWidth,
-          this.state.arenaHeight,
-        );
-
-        this.tryFire(sessionId, unit, target, runtime, now, intent, los);
-      } else {
-        const clamped = clampToOval(
-          unit.x,
-          unit.y,
-          this.state.arenaWidth,
-          this.state.arenaHeight,
-          getHitboxRadius(unit.chassisId as ChassisId),
-        );
-        unit.x = clamped.x;
-        unit.y = clamped.y;
+        this.tryFire(sessionId, unit, target, runtime, now, intent, fireLos);
       }
     }
 
@@ -203,7 +234,9 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     intent: { canFire: boolean; facingThreshold: number },
     hasLos: boolean,
   ) {
-    if (!intent.canFire || runtime.fireCooldown > 0 || !hasLos) return;
+    const sniperUlt = consumeSniperUlt(runtime.ai, now);
+    const canFireNow = intent.canFire || sniperUlt;
+    if (!canFireNow || runtime.fireCooldown > 0 || !hasLos) return;
 
     const weaponId = attacker.weaponId as WeaponId;
     const range = getWeaponRange(weaponId);
@@ -212,14 +245,16 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
       getHitboxRadius(attacker.chassisId as ChassisId) +
       getHitboxRadius(target.chassisId as ChassisId);
 
-    if (dist > range + hitRadius) return;
+    if (!sniperUlt && dist > range + hitRadius) return;
 
     const aimAngle = Math.atan2(target.y - attacker.y, target.x - attacker.x);
-    if (angleDiff(attacker.rotation, aimAngle) > intent.facingThreshold) {
+    if (!sniperUlt && angleDiff(attacker.rotation, aimAngle) > intent.facingThreshold) {
       return;
     }
 
-    runtime.fireCooldown = getFireIntervalSec(weaponId, attacker.overloaded);
+    runtime.fireCooldown = sniperUlt
+      ? 0.6
+      : getFireIntervalSec(weaponId, attacker.overloaded);
     attacker.lastFireAt = now;
 
     if (attacker.personalityId === 'coward') {
@@ -230,11 +265,73 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
       return;
     }
 
-    const damage = getWeaponDamage(weaponId);
+    let damage = computeAttackDamage(
+      {
+        personalityId: attacker.personalityId,
+        weaponId: attacker.weaponId as WeaponId,
+        overloaded: attacker.overloaded,
+        x: attacker.x,
+        y: attacker.y,
+      },
+      target,
+      runtime.ai.phase,
+      isBerserkUltActive(runtime.ai, now),
+      sniperUlt,
+    );
+
+    const targetRuntime = this.runtimes.get(target.sessionId);
+    if (targetRuntime) {
+      recordAiDamage(targetRuntime.ai, attackerId, now, attacker.x, attacker.y);
+      damage = absorbShieldDamage(targetRuntime.ai, damage);
+    }
+
+    if (damage <= 0) return;
+
     target.hp = Math.max(0, target.hp - damage);
 
     if (target.hp <= 0) {
       this.killUnit(target.sessionId, attackerId);
+    }
+  }
+
+  private detonateKamikaze(sessionId: string, unit: UnitState) {
+    const ult = balance.ults.kamikaze;
+    const baseRadius = 120 * ult.explosionRadiusMultiplier;
+
+    for (const [otherId, other] of this.state.units.entries()) {
+      if (!other.alive) continue;
+      const dist = distance(unit.x, unit.y, other.x, other.y);
+      if (dist > baseRadius) continue;
+
+      const falloff = 1 - dist / baseRadius;
+      const dmg =
+        ult.damageCenterMin +
+        (ult.damageCenterMax - ult.damageCenterMin) * falloff;
+      const otherRuntime = this.runtimes.get(otherId);
+      let finalDmg = dmg;
+      if (otherRuntime) {
+        finalDmg = absorbShieldDamage(otherRuntime.ai, finalDmg);
+        if (otherId !== sessionId) {
+          recordAiDamage(otherRuntime.ai, sessionId, Date.now(), unit.x, unit.y);
+        }
+      }
+      if (finalDmg <= 0) continue;
+
+      other.hp = Math.max(0, other.hp - finalDmg);
+      if (other.hp <= 0 && otherId !== sessionId) {
+        this.killUnit(otherId, sessionId);
+      }
+    }
+
+    const runtime = this.runtimes.get(sessionId);
+    unit.alive = false;
+    unit.hp = 0;
+    unit.respawnInSec = balance.timings.respawnSec;
+    unit.aiMood = '';
+    if (runtime) {
+      runtime.ai.targetSessionId = null;
+      runtime.ai.phase = 'approach';
+      runtime.ai.moodLabel = '';
     }
   }
 
@@ -246,12 +343,14 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     victim.alive = false;
     victim.respawnInSec = balance.timings.respawnSec;
     victim.hp = 0;
+    victim.aiMood = '';
 
     const victimRuntime = this.runtimes.get(victimId);
     if (victimRuntime) {
       victimRuntime.lastKillerId = killerId;
       victimRuntime.ai.targetSessionId = null;
       victimRuntime.ai.phase = 'approach';
+      victimRuntime.ai.moodLabel = '';
     }
 
     if (killer && killer.alive) {
@@ -276,7 +375,9 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     unit.respawnInSec = 0;
     unit.streak = 0;
     unit.lastFireAt = 0;
+    unit.aiMood = 'МСТИТ';
     runtime.ai = createAiRuntime();
+    initRevengeAi(runtime.ai, runtime.lastKillerId, now);
     runtime.fireCooldown = 0;
     runtime.invulnerableUntil = now + balance.timings.invulnerabilityAfterRespawnSec * 1000;
   }
@@ -285,12 +386,29 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     const killer = runtime.lastKillerId
       ? this.state.units.get(runtime.lastKillerId)
       : null;
+    const self = this.state.units.get(sessionId);
+    const radius = self
+      ? getHitboxRadius(self.chassisId as ChassisId)
+      : 20;
 
-    let best = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
+    let best = pickClearSpawn(
+      this.state.arenaWidth,
+      this.state.arenaHeight,
+      radius,
+      this.obstacles,
+    );
     let bestScore = -Infinity;
 
-    for (let i = 0; i < 12; i++) {
-      const candidate = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
+    for (let i = 0; i < 16; i++) {
+      const candidate = pickClearSpawn(
+        this.state.arenaWidth,
+        this.state.arenaHeight,
+        radius,
+        this.obstacles,
+      );
+      if (!isNavigablePoint(candidate.x, candidate.y, radius, this.obstacles)) {
+        continue;
+      }
       let score = 0;
 
       for (const [otherId, other] of this.state.units.entries()) {

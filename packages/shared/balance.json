@@ -6,7 +6,7 @@
       "widthPx": 1800,
       "heightPx": 1000,
       "shape": "oval",
-      "obstacleCount": { "min": 5, "max": 7 }
+      "obstacleCount": { "min": 8, "max": 12 }
     },
     "players": {
       "softCap": 32,
@@ -187,13 +187,15 @@
     "spawnEdge": "oval_perimeter"
   },
   "ai": {
-    "turnToTargetSec": { "drone": 0.15, "mech": 0.2, "tank": 0.25 },
+    "turnToTargetSec": { "drone": 0.55, "mech": 0.75, "tank": 1.05 },
     "targetRefreshSec": 0.9,
     "losSwitchTargetSec": 2.0,
     "faceBeforeMoveAngleRad": 0.65,
-    "fireFacingAngleRad": 0.28,
-    "obstacleAvoidMarginPx": 10,
-    "obstacleAvoidLookAheadPx": 58,
+    "fireFacingAngleRad": 0.22,
+    "obstacleAvoidMarginPx": 14,
+    "obstacleAvoidLookAheadPx": 78,
+    "obstacleRepulsionRadiusPx": 95,
+    "movementSubsteps": 4,
     "rocketLeadTimeSec": 0.3,
     "tankRetreatHpPercent": 0.35,
     "tankReturnHpPercent": 0.55,
@@ -205,6 +207,29 @@
       "aggressionCooldownSec": 1.5,
       "crowdAvoidRadiusPx": 200,
       "crowdAvoidCount": 3
+    },
+    "intrigue": {
+      "leaderKillFocusBonus": 38,
+      "dogpileLeaderMinKills": 2,
+      "revengeDurationSec": 12,
+      "revengeScoreBonus": 55,
+      "targetStickinessSec": 2.8,
+      "targetSwitchScoreDelta": 30,
+      "flankWhenLosBlockedSec": 1.1,
+      "thinkPauseMinSec": 0.15,
+      "thinkPauseMaxSec": 0.45
+    },
+    "vision": {
+      "lastSeenMemorySec": 3.8,
+      "searchSpeedMul": 0.78,
+      "investigateSpeedMul": 0.68,
+      "arriveLastSeenPx": 42
+    },
+    "botAbilities": {
+      "overloadHpThreshold": 0.5,
+      "berserkUltRangePx": 220,
+      "kamikazeDetonateRangePx": 95,
+      "kamikazeSelfHpThreshold": 0.3
     }
   },
   "leaderboard": {

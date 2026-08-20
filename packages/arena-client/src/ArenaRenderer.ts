@@ -4,6 +4,7 @@ import {
   CHASSIS_VISUAL,
   UnitState,
   getDefaultObstacles,
+  hasLineOfSight,
   parseHexColor,
   type ChassisId,
   type PersonalityId,
@@ -12,6 +13,7 @@ import {
 import { drawUnitShape, tracerColor } from './drawUnit.js';
 interface UnitView {
   container: Container;
+  bodyLayer: Container;
   body: Graphics;
   glow: Graphics;
   nameTag: Text;
@@ -85,7 +87,7 @@ export class ArenaRenderer {
   private tickInterpolation() {
     const dt = this.app.ticker.deltaMS / 1000;
     const posSmooth = 1 - Math.exp(-14 * dt);
-    const rotSmooth = 1 - Math.exp(-18 * dt);
+    const rotSmooth = 1 - Math.exp(-8 * dt);
 
     for (const view of this.unitViews.values()) {
       if (!view.interpolate) continue;
@@ -100,7 +102,7 @@ export class ArenaRenderer {
 
       view.container.x = view.renderX;
       view.container.y = view.renderY;
-      view.container.rotation = view.renderRotation;
+      view.bodyLayer.rotation = view.renderRotation;
     }
   }
 
@@ -165,6 +167,7 @@ export class ArenaRenderer {
 
   private createUnitView(sessionId: string, unit: UnitState): UnitView {
     const container = new Container();
+    const bodyLayer = new Container();
     const glow = new Graphics();
     const body = new Graphics();
     const nameTag = new Text({
@@ -179,10 +182,12 @@ export class ArenaRenderer {
     nameTag.anchor.set(0.5, 1);
     nameTag.y = -32;
 
-    container.addChild(glow, body, nameTag);
+    bodyLayer.addChild(glow, body);
+    container.addChild(bodyLayer, nameTag);
 
     return {
       container,
+      bodyLayer,
       body,
       glow,
       nameTag,
@@ -224,7 +229,7 @@ export class ArenaRenderer {
       view.targetRotation = unit.rotation;
       view.container.x = unit.x;
       view.container.y = unit.y;
-      view.container.rotation = unit.rotation;
+      view.bodyLayer.rotation = unit.rotation;
       view.container.visible = true;
       view.interpolate = true;
       this.spawnRespawnFx(unit.x, unit.y, accent);
@@ -288,7 +293,8 @@ export class ArenaRenderer {
 
     const killLabel = unit.kills > 0 ? ` · ${unit.kills}K` : '';
     const streakLabel = unit.streak >= 3 ? ' ★' : '';
-    view.nameTag.text = `${unit.name}${killLabel}${streakLabel}`;
+    const moodLabel = unit.aiMood ? ` [${unit.aiMood}]` : '';
+    view.nameTag.text = `${unit.name}${killLabel}${streakLabel}${moodLabel}`;
     view.nameTag.alpha = 0.95;
   }
 
@@ -321,15 +327,17 @@ export class ArenaRenderer {
   ) {
     let endX = view.renderX + Math.cos(view.renderRotation) * 80;
     let endY = view.renderY + Math.sin(view.renderRotation) * 80;
+    const obstacles = getDefaultObstacles(this.arenaWidth, this.arenaHeight);
 
+    let bestDist = Infinity;
     for (const other of unitsById.values()) {
       if (other.sessionId === unit.sessionId || !other.alive) continue;
       const dist = Math.hypot(other.x - unit.x, other.y - unit.y);
-      if (dist < 420) {
-        endX = other.x;
-        endY = other.y;
-        break;
-      }
+      if (dist >= bestDist || dist > 520) continue;
+      if (!hasLineOfSight(unit.x, unit.y, other.x, other.y, obstacles)) continue;
+      bestDist = dist;
+      endX = other.x;
+      endY = other.y;
     }
 
     const color = tracerColor(unit.weaponId as WeaponId);

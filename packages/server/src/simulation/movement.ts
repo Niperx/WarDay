@@ -1,11 +1,10 @@
 import {
   balance,
   clampToOval,
-  findNavigationAngle,
   getHitboxRadius,
   getTurnRateRadPerSec,
   lerpAngle,
-  moveWithObstacles,
+  moveTowardGoal,
   type ChassisId,
   type ObstacleRect,
 } from '@warday/shared';
@@ -27,37 +26,18 @@ export function applySteeredMovement(
   const radius = getHitboxRadius(chassisId);
   const turnRate = getTurnRateRadPerSec(chassisId);
 
-  const navAngle = findNavigationAngle(
-    unit.x,
-    unit.y,
-    navGoalX,
-    navGoalY,
-    radius,
-    obstacles,
-  );
-
-  const moving = moveSpeedMul > 0.2;
-  const faceAngle = moving ? navAngle : aimAngle;
-  unit.rotation = lerpAngle(unit.rotation, faceAngle, turnRate * dt);
-
-  const angleGap = Math.abs(
-    Math.atan2(Math.sin(navAngle - unit.rotation), Math.cos(navAngle - unit.rotation)),
-  );
-  const faceFactor = Math.max(
-    0,
-    1 - angleGap / balance.ai.faceBeforeMoveAngleRad,
-  );
-
-  const step = speedPxPerSec * moveSpeedMul * faceFactor * dt;
+  const step = speedPxPerSec * moveSpeedMul * dt;
   if (step <= 0.01) {
+    unit.rotation = lerpAngle(unit.rotation, aimAngle, turnRate * dt);
     return;
   }
 
-  const dx = Math.cos(unit.rotation) * step;
-  const dy = Math.sin(unit.rotation) * step;
-
-  const moved = moveWithObstacles(unit.x, unit.y, dx, dy, radius, obstacles);
+  const moved = moveTowardGoal(unit.x, unit.y, navGoalX, navGoalY, step, radius, obstacles);
   const clamped = clampToOval(moved.x, moved.y, arenaWidth, arenaHeight, radius);
+
+  const navigating = moveSpeedMul > 0.28;
+  const faceAngle = navigating ? moved.moveAngle : aimAngle;
+  unit.rotation = lerpAngle(unit.rotation, faceAngle, turnRate * dt);
 
   unit.x = clamped.x;
   unit.y = clamped.y;

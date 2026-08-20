@@ -18,6 +18,7 @@ export class UnitState extends Schema {
   @type('boolean') overloaded = false;
   @type('number') respawnInSec = 0;
   @type('number') lastFireAt = 0;
+  @type('string') aiMood = '';
 }
 
 export class ArenaState extends Schema {
