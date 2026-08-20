@@ -17,6 +17,7 @@ export class UnitState extends Schema {
   @type('boolean') alive = true;
   @type('boolean') overloaded = false;
   @type('number') respawnInSec = 0;
+  @type('number') lastFireAt = 0;
 }
 
 export class ArenaState extends Schema {

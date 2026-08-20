@@ -1,7 +1,7 @@
 {
   "meta": {
     "version": "0.1.0",
-    "baseMoveSpeedPxPerSec": 140,
+    "baseMoveSpeedPxPerSec": 88,
     "arena": {
       "widthPx": 1800,
       "heightPx": 1000,
@@ -188,6 +188,12 @@
   },
   "ai": {
     "turnToTargetSec": { "drone": 0.15, "mech": 0.2, "tank": 0.25 },
+    "targetRefreshSec": 0.9,
+    "losSwitchTargetSec": 2.0,
+    "faceBeforeMoveAngleRad": 0.65,
+    "fireFacingAngleRad": 0.28,
+    "obstacleAvoidMarginPx": 10,
+    "obstacleAvoidLookAheadPx": 58,
     "rocketLeadTimeSec": 0.3,
     "tankRetreatHpPercent": 0.35,
     "tankReturnHpPercent": 0.55,

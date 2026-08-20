@@ -3,10 +3,13 @@ import {
   ArenaState,
   CHASSIS_VISUAL,
   UnitState,
+  getDefaultObstacles,
   parseHexColor,
   type ChassisId,
+  type PersonalityId,
+  type WeaponId,
 } from '@warday/shared';
-
+import { drawUnitShape, tracerColor } from './drawUnit.js';
 interface UnitView {
   container: Container;
   body: Graphics;
@@ -15,6 +18,25 @@ interface UnitView {
   sessionId: string;
   renderX: number;
   renderY: number;
+  renderRotation: number;
+  targetX: number;
+  targetY: number;
+  targetRotation: number;
+  lastFireAt: number;
+  lastHp: number;
+  wasAlive: boolean;
+  interpolate: boolean;
+}
+
+interface Tracer {
+  gfx: Graphics;
+  life: number;
+}
+
+interface BurstFx {
+  gfx: Graphics;
+  life: number;
+  maxLife: number;
 }
 
 export class ArenaRenderer {
@@ -22,8 +44,11 @@ export class ArenaRenderer {
   readonly world: Container;
 
   private arenaGfx!: Graphics;
+  private fxLayer = new Container();
   private unitsLayer = new Container();
   private unitViews = new Map<string, UnitView>();
+  private tracers: Tracer[] = [];
+  private bursts: BurstFx[] = [];
   private arenaWidth = 1800;
   private arenaHeight = 1000;
 
@@ -31,6 +56,7 @@ export class ArenaRenderer {
     this.app = app;
     this.world = new Container();
     app.stage.addChild(this.world);
+    this.world.addChild(this.fxLayer);
     this.world.addChild(this.unitsLayer);
   }
 
@@ -49,7 +75,60 @@ export class ArenaRenderer {
     renderer.drawArena();
     renderer.centerWorld();
     window.addEventListener('resize', () => renderer.centerWorld());
+    app.ticker.add(() => {
+      renderer.tickFx();
+      renderer.tickInterpolation();
+    });
     return renderer;
+  }
+
+  private tickInterpolation() {
+    const dt = this.app.ticker.deltaMS / 1000;
+    const posSmooth = 1 - Math.exp(-14 * dt);
+    const rotSmooth = 1 - Math.exp(-18 * dt);
+
+    for (const view of this.unitViews.values()) {
+      if (!view.interpolate) continue;
+
+      view.renderX += (view.targetX - view.renderX) * posSmooth;
+      view.renderY += (view.targetY - view.renderY) * posSmooth;
+
+      let rotDiff = view.targetRotation - view.renderRotation;
+      while (rotDiff > Math.PI) rotDiff -= Math.PI * 2;
+      while (rotDiff < -Math.PI) rotDiff += Math.PI * 2;
+      view.renderRotation += rotDiff * rotSmooth;
+
+      view.container.x = view.renderX;
+      view.container.y = view.renderY;
+      view.container.rotation = view.renderRotation;
+    }
+  }
+
+  private tickFx() {
+    const dt = this.app.ticker.deltaMS / 1000;
+    for (let i = this.tracers.length - 1; i >= 0; i--) {
+      const tracer = this.tracers[i];
+      tracer.life -= dt;
+      tracer.gfx.alpha = Math.max(0, tracer.life / 0.12);
+      if (tracer.life <= 0) {
+        this.fxLayer.removeChild(tracer.gfx);
+        tracer.gfx.destroy();
+        this.tracers.splice(i, 1);
+      }
+    }
+
+    for (let i = this.bursts.length - 1; i >= 0; i--) {
+      const burst = this.bursts[i];
+      burst.life -= dt;
+      const t = 1 - burst.life / burst.maxLife;
+      burst.gfx.alpha = Math.max(0, 1 - t);
+      burst.gfx.scale.set(1 + t * 1.6);
+      if (burst.life <= 0) {
+        this.fxLayer.removeChild(burst.gfx);
+        burst.gfx.destroy();
+        this.bursts.splice(i, 1);
+      }
+    }
   }
 
   syncState(state: ArenaState) {
@@ -58,6 +137,11 @@ export class ArenaRenderer {
     this.drawArena();
 
     const aliveIds = new Set<string>();
+    const unitsById = new Map<string, UnitState>();
+
+    state.units.forEach((unit, sessionId) => {
+      unitsById.set(sessionId, unit);
+    });
 
     state.units.forEach((unit, sessionId) => {
       aliveIds.add(sessionId);
@@ -67,7 +151,7 @@ export class ArenaRenderer {
         this.unitViews.set(sessionId, view);
         this.unitsLayer.addChild(view.container);
       }
-      this.updateUnitView(view, unit);
+      this.updateUnitView(view, unit, unitsById);
     });
 
     for (const [sessionId, view] of this.unitViews) {
@@ -93,7 +177,7 @@ export class ArenaRenderer {
       },
     });
     nameTag.anchor.set(0.5, 1);
-    nameTag.y = -24;
+    nameTag.y = -32;
 
     container.addChild(glow, body, nameTag);
 
@@ -105,75 +189,159 @@ export class ArenaRenderer {
       sessionId,
       renderX: unit.x,
       renderY: unit.y,
+      renderRotation: unit.rotation,
+      targetX: unit.x,
+      targetY: unit.y,
+      targetRotation: unit.rotation,
+      lastFireAt: unit.lastFireAt,
+      lastHp: unit.hp,
+      wasAlive: unit.alive,
+      interpolate: unit.alive,
     };
   }
 
-  private updateUnitView(view: UnitView, unit: UnitState) {
-    const lerp = 0.22;
-    view.renderX += (unit.x - view.renderX) * lerp;
-    view.renderY += (unit.y - view.renderY) * lerp;
+  private updateUnitView(
+    view: UnitView,
+    unit: UnitState,
+    unitsById: Map<string, UnitState>,
+  ) {
+    const accent = parseHexColor(unit.color);
+    const justDied = view.wasAlive && !unit.alive;
+    const justRespawned = !view.wasAlive && unit.alive;
 
-    view.container.x = view.renderX;
-    view.container.y = view.renderY;
-    view.container.rotation = unit.rotation;
+    if (justDied) {
+      this.spawnDeathFx(view.renderX, view.renderY, accent);
+      view.container.visible = false;
+      view.interpolate = false;
+    }
+
+    if (justRespawned) {
+      view.renderX = unit.x;
+      view.renderY = unit.y;
+      view.renderRotation = unit.rotation;
+      view.targetX = unit.x;
+      view.targetY = unit.y;
+      view.targetRotation = unit.rotation;
+      view.container.x = unit.x;
+      view.container.y = unit.y;
+      view.container.rotation = unit.rotation;
+      view.container.visible = true;
+      view.interpolate = true;
+      this.spawnRespawnFx(unit.x, unit.y, accent);
+    }
+
+    if (unit.alive) {
+      view.targetX = unit.x;
+      view.targetY = unit.y;
+      view.targetRotation = unit.rotation;
+    }
+
+    view.wasAlive = unit.alive;
+
+    if (!unit.alive) {
+      view.lastHp = unit.hp;
+      return;
+    }
 
     const chassisId = unit.chassisId as ChassisId;
+
     const visual = CHASSIS_VISUAL[chassisId] ?? CHASSIS_VISUAL.mech;
-    const accent = parseHexColor(unit.color);
-    const alpha = unit.alive ? 1 : 0.35;
+
+    view.nameTag.style.fill = accent;
+    view.nameTag.style.stroke = { color: 0x000810, width: 3 };
 
     view.body.clear();
     view.glow.clear();
 
     if (unit.overloaded) {
-      view.glow.circle(0, 0, visual.radius + 10);
-      view.glow.fill({ color: accent, alpha: 0.18 });
+      view.glow.circle(0, 0, visual.radius + 12);
+      view.glow.stroke({ color: accent, width: 2, alpha: 0.6 });
     }
 
-    if (!unit.alive) {
+    if (unit.hp < view.lastHp && unit.alive) {
       view.glow.circle(0, 0, visual.radius + 6);
-      view.glow.fill({ color: 0x334455, alpha: 0.25 });
+      view.glow.fill({ color: 0xff3355, alpha: 0.4 });
     }
 
-    this.drawChassisBody(view.body, chassisId, visual.radius, accent, alpha);
+    if (unit.streak >= 3 && unit.alive) {
+      view.glow.circle(0, 0, visual.radius + 14);
+      view.glow.stroke({ color: accent, width: 1.5, alpha: 0.45 });
+    }
 
-    view.nameTag.text = unit.name;
-    view.nameTag.alpha = unit.alive ? 0.85 : 0.45;
+    if (unit.lastFireAt > view.lastFireAt && unit.alive) {
+      this.spawnTracer(view, unit, unitsById);
+    }
+
+    view.lastFireAt = unit.lastFireAt;
+    view.lastHp = unit.hp;
+
+    drawUnitShape(view.body, {
+      chassisId,
+      weaponId: unit.weaponId as WeaponId,
+      personalityId: unit.personalityId as PersonalityId,
+      accent,
+      radius: visual.radius,
+      alpha: 1,
+      overloaded: unit.overloaded,
+      streak: unit.streak,
+    });
+
+    const killLabel = unit.kills > 0 ? ` · ${unit.kills}K` : '';
+    const streakLabel = unit.streak >= 3 ? ' ★' : '';
+    view.nameTag.text = `${unit.name}${killLabel}${streakLabel}`;
+    view.nameTag.alpha = 0.95;
   }
 
-  private drawChassisBody(
-    g: Graphics,
-    chassisId: ChassisId,
-    radius: number,
-    accent: number,
-    alpha: number,
+  private spawnBurstFx(x: number, y: number, color: number, maxLife: number, radius: number) {
+    const gfx = new Graphics();
+    gfx.x = x;
+    gfx.y = y;
+    gfx.circle(0, 0, radius);
+    gfx.stroke({ color, width: 2, alpha: 0.85 });
+    gfx.circle(0, 0, radius * 0.55);
+    gfx.stroke({ color: 0xffffff, width: 1, alpha: 0.5 });
+    this.fxLayer.addChild(gfx);
+    this.bursts.push({ gfx, life: maxLife, maxLife });
+  }
+
+  private spawnDeathFx(x: number, y: number, accent: number) {
+    this.spawnBurstFx(x, y, 0xff4466, 0.45, 18);
+    this.spawnBurstFx(x, y, accent, 0.35, 12);
+  }
+
+  private spawnRespawnFx(x: number, y: number, accent: number) {
+    this.spawnBurstFx(x, y, accent, 0.35, 14);
+    this.spawnBurstFx(x, y, 0xffffff, 0.25, 8);
+  }
+
+  private spawnTracer(
+    view: UnitView,
+    unit: UnitState,
+    unitsById: Map<string, UnitState>,
   ) {
-    g.fill({ color: 0x12121c, alpha });
+    let endX = view.renderX + Math.cos(view.renderRotation) * 80;
+    let endY = view.renderY + Math.sin(view.renderRotation) * 80;
 
-    if (chassisId === 'drone') {
-      g.moveTo(radius, 0);
-      g.lineTo(-radius * 0.6, radius * 0.55);
-      g.lineTo(-radius * 0.4, 0);
-      g.lineTo(-radius * 0.6, -radius * 0.55);
-      g.closePath();
-      g.fill();
-      g.circle(-radius * 0.55, 0, radius * 0.18);
-      g.fill({ color: accent, alpha: 0.9 });
-      return;
+    for (const other of unitsById.values()) {
+      if (other.sessionId === unit.sessionId || !other.alive) continue;
+      const dist = Math.hypot(other.x - unit.x, other.y - unit.y);
+      if (dist < 420) {
+        endX = other.x;
+        endY = other.y;
+        break;
+      }
     }
 
-    if (chassisId === 'tank') {
-      g.roundRect(-radius, -radius * 0.72, radius * 2, radius * 1.44, 6);
-      g.fill();
-      g.roundRect(radius * 0.2, -radius * 0.18, radius * 0.95, radius * 0.36, 3);
-      g.fill({ color: accent, alpha: 0.85 });
-      return;
-    }
-
-    g.roundRect(-radius * 0.75, -radius * 0.85, radius * 1.5, radius * 1.7, 5);
-    g.fill();
-    g.rect(radius * 0.2, -radius * 0.12, radius * 0.9, radius * 0.24);
-    g.fill({ color: accent, alpha: 0.9 });
+    const color = tracerColor(unit.weaponId as WeaponId);
+    const gfx = new Graphics();
+    gfx.moveTo(view.renderX, view.renderY);
+    gfx.lineTo(endX, endY);
+    gfx.stroke({ color, width: 2.5, alpha: 0.9 });
+    // Muzzle flash dot
+    gfx.circle(view.renderX, view.renderY, 3);
+    gfx.fill({ color: 0xffffff, alpha: 0.85 });
+    this.fxLayer.addChild(gfx);
+    this.tracers.push({ gfx, life: 0.12 });
   }
 
   private drawArena() {
@@ -198,19 +366,15 @@ export class ArenaRenderer {
     this.arenaGfx.ellipse(cx, cy, w / 2 - 18, h / 2 - 18);
     this.arenaGfx.stroke({ color: 0x00f0ff, width: 1, alpha: 0.12 });
 
-    // Placeholder obstacles
-    const obstacles = [
-      { x: cx - 280, y: cy - 120, w: 120, h: 48 },
-      { x: cx + 160, y: cy - 180, w: 90, h: 90 },
-      { x: cx - 80, y: cy + 140, w: 140, h: 56 },
-      { x: cx + 320, y: cy + 60, w: 100, h: 44 },
-      { x: cx - 420, y: cy + 40, w: 80, h: 80 },
-    ];
+    // Placeholder obstacles (shared with server collision)
+    const obstacles = getDefaultObstacles(w, h);
 
     for (const obs of obstacles) {
       this.arenaGfx.roundRect(obs.x, obs.y, obs.w, obs.h, 6);
-      this.arenaGfx.fill({ color: 0x161622 });
-      this.arenaGfx.stroke({ color: 0x446688, width: 1, alpha: 0.45 });
+      this.arenaGfx.fill({ color: 0x2a3348 });
+      this.arenaGfx.stroke({ color: 0x7aa0c8, width: 1.5, alpha: 0.72 });
+      this.arenaGfx.roundRect(obs.x + 4, obs.y + 4, obs.w - 8, obs.h - 8, 4);
+      this.arenaGfx.stroke({ color: 0x9ec4e8, width: 1, alpha: 0.18 });
     }
 
     this.centerWorld();

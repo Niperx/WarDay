@@ -2,37 +2,65 @@ import { Room, Client } from 'colyseus';
 import {
   ArenaState,
   UnitState,
+  angleDiff,
   balance,
   clampToOval,
+  distance,
   getChassis,
+  getDefaultObstacles,
+  getFireIntervalSec,
+  getHitboxRadius,
   getMoveSpeedPxPerSec,
+  getWeaponDamage,
+  getWeaponRange,
+  hasLineOfSight,
   randomOvalPoint,
   type ChassisId,
   type JoinOptions,
+  type ObstacleRect,
+  type PersonalityId,
   type PlayerBuild,
   type ServerMessage,
+  type WeaponId,
   TICK_RATE_HZ,
 } from '@warday/shared';
+import {
+  computeAiIntent,
+  createAiRuntime,
+  onCowardShotFired,
+  refreshTargetIfNeeded,
+  updateAiPhase,
+  type AiRuntime,
+} from '../simulation/aiController.js';
+import { applySteeredMovement } from '../simulation/movement.js';
+import { BOT_COUNT, botSessionId, createBotBuild } from '../simulation/bots.js';
 
 interface UnitRuntime {
-  targetX: number;
-  targetY: number;
+  ai: AiRuntime;
+  fireCooldown: number;
   overloadEndsAt: number;
   overloadReadyAt: number;
-  wanderTimer: number;
+  invulnerableUntil: number;
+  lastKillerId: string | null;
 }
 
 export class ArenaRoom extends Room<{ state: ArenaState }> {
   state = new ArenaState();
   private runtimes = new Map<string, UnitRuntime>();
   private phoneSessions = new Set<string>();
+  private obstacles: ObstacleRect[] = [];
 
   onCreate() {
     this.state.arenaWidth = balance.meta.arena.widthPx;
     this.state.arenaHeight = balance.meta.arena.heightPx;
+    this.obstacles = getDefaultObstacles(this.state.arenaWidth, this.state.arenaHeight);
 
     this.onMessage('overload', (client) => this.handleOverload(client.sessionId));
     this.onMessage('ult', (client) => this.handleUlt(client.sessionId));
+
+    for (let i = 0; i < BOT_COUNT; i++) {
+      this.spawnUnit(botSessionId(i), createBotBuild(i));
+    }
 
     this.setSimulationInterval((deltaTime) => this.tick(deltaTime), 1000 / TICK_RATE_HZ);
   }
@@ -74,20 +102,24 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     unit.maxHp = chassis.hp;
     unit.alive = true;
     unit.respawnInSec = 0;
+    unit.streak = 0;
+    unit.lastFireAt = 0;
 
     this.state.units.set(sessionId, unit);
     this.runtimes.set(sessionId, {
-      targetX: spawn.x,
-      targetY: spawn.y,
+      ai: createAiRuntime(),
+      fireCooldown: 0,
       overloadEndsAt: 0,
       overloadReadyAt: 0,
-      wanderTimer: 0,
+      invulnerableUntil: Date.now() + balance.timings.invulnerabilityAfterRespawnSec * 1000,
+      lastKillerId: null,
     });
   }
 
   private tick(deltaTimeMs: number) {
     const dt = deltaTimeMs / 1000;
     const now = Date.now();
+    const unitList = [...this.state.units.values()];
 
     for (const [sessionId, unit] of this.state.units.entries()) {
       const runtime = this.runtimes.get(sessionId);
@@ -102,52 +134,139 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
       }
 
       unit.overloaded = now < runtime.overloadEndsAt;
+      runtime.fireCooldown = Math.max(0, runtime.fireCooldown - dt);
 
-      runtime.wanderTimer -= dt;
-      if (runtime.wanderTimer <= 0) {
-        const next = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 80);
-        runtime.targetX = next.x;
-        runtime.targetY = next.y;
-        runtime.wanderTimer = 2 + Math.random() * 3;
+      const targetUnit = refreshTargetIfNeeded(
+        runtime.ai,
+        sessionId,
+        unit,
+        unitList,
+        dt,
+      );
+
+      if (targetUnit) {
+        const target = this.state.units.get(targetUnit.sessionId);
+        if (!target?.alive) continue;
+
+        const los = hasLineOfSight(
+          unit.x,
+          unit.y,
+          target.x,
+          target.y,
+          this.obstacles,
+        );
+
+        updateAiPhase(runtime.ai, unit, targetUnit, unitList, dt, los);
+
+        const intent = computeAiIntent(runtime.ai, unit, targetUnit, unitList);
+        let speed = getMoveSpeedPxPerSec(unit.chassisId as ChassisId);
+        if (unit.overloaded) {
+          speed *= 1 + balance.timings.overload.speedBonus;
+        }
+
+        applySteeredMovement(
+          unit,
+          intent.navGoalX,
+          intent.navGoalY,
+          intent.aimAngle,
+          speed,
+          intent.moveSpeedMul,
+          dt,
+          this.obstacles,
+          this.state.arenaWidth,
+          this.state.arenaHeight,
+        );
+
+        this.tryFire(sessionId, unit, target, runtime, now, intent, los);
+      } else {
+        const clamped = clampToOval(
+          unit.x,
+          unit.y,
+          this.state.arenaWidth,
+          this.state.arenaHeight,
+          getHitboxRadius(unit.chassisId as ChassisId),
+        );
+        unit.x = clamped.x;
+        unit.y = clamped.y;
       }
-
-      this.moveUnit(unit, runtime, dt, now);
     }
 
     this.refreshCounts();
   }
 
-  private moveUnit(unit: UnitState, runtime: UnitRuntime, dt: number, now: number) {
-    const chassisId = unit.chassisId as ChassisId;
-    let speed = getMoveSpeedPxPerSec(chassisId);
+  private tryFire(
+    attackerId: string,
+    attacker: UnitState,
+    target: UnitState,
+    runtime: UnitRuntime,
+    now: number,
+    intent: { canFire: boolean; facingThreshold: number },
+    hasLos: boolean,
+  ) {
+    if (!intent.canFire || runtime.fireCooldown > 0 || !hasLos) return;
 
-    if (unit.overloaded) {
-      speed *= 1 + balance.timings.overload.speedBonus;
+    const weaponId = attacker.weaponId as WeaponId;
+    const range = getWeaponRange(weaponId);
+    const dist = distance(attacker.x, attacker.y, target.x, target.y);
+    const hitRadius =
+      getHitboxRadius(attacker.chassisId as ChassisId) +
+      getHitboxRadius(target.chassisId as ChassisId);
+
+    if (dist > range + hitRadius) return;
+
+    const aimAngle = Math.atan2(target.y - attacker.y, target.x - attacker.x);
+    if (angleDiff(attacker.rotation, aimAngle) > intent.facingThreshold) {
+      return;
     }
 
-    const dx = runtime.targetX - unit.x;
-    const dy = runtime.targetY - unit.y;
-    const dist = Math.hypot(dx, dy);
+    runtime.fireCooldown = getFireIntervalSec(weaponId, attacker.overloaded);
+    attacker.lastFireAt = now;
 
-    if (dist > 4) {
-      const step = Math.min(dist, speed * dt);
-      unit.x += (dx / dist) * step;
-      unit.y += (dy / dist) * step;
-      unit.rotation = Math.atan2(dy, dx);
+    if (attacker.personalityId === 'coward') {
+      onCowardShotFired(runtime.ai);
     }
 
-    const clamped = clampToOval(unit.x, unit.y, this.state.arenaWidth, this.state.arenaHeight, 24);
-    unit.x = clamped.x;
-    unit.y = clamped.y;
+    if (now < (this.runtimes.get(target.sessionId)?.invulnerableUntil ?? 0)) {
+      return;
+    }
 
-    void now;
+    const damage = getWeaponDamage(weaponId);
+    target.hp = Math.max(0, target.hp - damage);
+
+    if (target.hp <= 0) {
+      this.killUnit(target.sessionId, attackerId);
+    }
+  }
+
+  private killUnit(victimId: string, killerId: string) {
+    const victim = this.state.units.get(victimId);
+    const killer = this.state.units.get(killerId);
+    if (!victim || !victim.alive) return;
+
+    victim.alive = false;
+    victim.respawnInSec = balance.timings.respawnSec;
+    victim.hp = 0;
+
+    const victimRuntime = this.runtimes.get(victimId);
+    if (victimRuntime) {
+      victimRuntime.lastKillerId = killerId;
+      victimRuntime.ai.targetSessionId = null;
+      victimRuntime.ai.phase = 'approach';
+    }
+
+    if (killer && killer.alive) {
+      killer.kills += 1;
+      killer.streak += 1;
+    }
   }
 
   private respawnUnit(sessionId: string, unit: UnitState) {
     const chassis = getChassis(unit.chassisId as ChassisId);
-    const spawn = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return;
+
+    const spawn = this.pickRespawnPoint(sessionId, runtime);
+    const now = Date.now();
 
     unit.alive = true;
     unit.hp = chassis.hp;
@@ -156,9 +275,56 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
     unit.y = spawn.y;
     unit.respawnInSec = 0;
     unit.streak = 0;
-    runtime.targetX = spawn.x;
-    runtime.targetY = spawn.y;
-    runtime.wanderTimer = 1;
+    unit.lastFireAt = 0;
+    runtime.ai = createAiRuntime();
+    runtime.fireCooldown = 0;
+    runtime.invulnerableUntil = now + balance.timings.invulnerabilityAfterRespawnSec * 1000;
+  }
+
+  private pickRespawnPoint(sessionId: string, runtime: UnitRuntime) {
+    const killer = runtime.lastKillerId
+      ? this.state.units.get(runtime.lastKillerId)
+      : null;
+
+    let best = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < 12; i++) {
+      const candidate = randomOvalPoint(this.state.arenaWidth, this.state.arenaHeight, 60);
+      let score = 0;
+
+      for (const [otherId, other] of this.state.units.entries()) {
+        if (otherId === sessionId || !other.alive) continue;
+        const dist = distance(candidate.x, candidate.y, other.x, other.y);
+        if (dist < balance.respawn.minEnemyDistancePx) {
+          score -= 1000 - dist;
+        } else {
+          score += dist;
+        }
+      }
+
+      if (killer?.alive) {
+        const angleToCandidate = Math.atan2(
+          candidate.y - killer.y,
+          candidate.x - killer.x,
+        );
+        const angleToKiller = Math.atan2(
+          killer.y - candidate.y,
+          killer.x - candidate.x,
+        );
+        const angleDiffVal = Math.abs(angleToCandidate - angleToKiller);
+        if (angleDiffVal < (balance.respawn.avoidKillerSectorDeg * Math.PI) / 180) {
+          score -= 500;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+    }
+
+    return best;
   }
 
   private handleOverload(sessionId: string) {
@@ -177,7 +343,6 @@ export class ArenaRoom extends Room<{ state: ArenaState }> {
   private handleUlt(sessionId: string) {
     const unit = this.state.units.get(sessionId);
     if (!unit || !unit.alive) return;
-    // Placeholder: ult VFX hook for prototype
     unit.rotation += 0.5;
   }
 

@@ -33,9 +33,9 @@ export const DEFAULT_WS_PORT = 2567;
 export const TICK_RATE_HZ = 30;
 
 export const CHASSIS_VISUAL = {
-  drone: { radius: 12, bodyColor: 0x1a1a2e },
-  mech: { radius: 18, bodyColor: 0x1a1a2e },
-  tank: { radius: 26, bodyColor: 0x1a1a2e },
+  drone: { radius: 14, bodyColor: 0x141c2a },
+  mech: { radius: 20, bodyColor: 0x141c2a },
+  tank: { radius: 28, bodyColor: 0x141c2a },
 } as const;
 
 export function parseHexColor(hex: string): number {
