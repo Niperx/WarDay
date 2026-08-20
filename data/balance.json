@@ -1,0 +1,231 @@
+{
+  "meta": {
+    "version": "0.1.0",
+    "baseMoveSpeedPxPerSec": 140,
+    "arena": {
+      "widthPx": 1800,
+      "heightPx": 1000,
+      "shape": "oval",
+      "obstacleCount": { "min": 5, "max": 7 }
+    },
+    "players": {
+      "softCap": 32,
+      "hardCap": 40
+    }
+  },
+
+  "chassis": {
+    "drone": {
+      "id": "drone",
+      "name": "Дрон",
+      "hp": 80,
+      "speedMultiplier": 1.35,
+      "hitboxRadiusPx": 14,
+      "size": "small",
+      "role": "Быстрый, хрупкий"
+    },
+    "mech": {
+      "id": "mech",
+      "name": "Мех",
+      "hp": 120,
+      "speedMultiplier": 1.0,
+      "hitboxRadiusPx": 20,
+      "size": "medium",
+      "role": "Универсал"
+    },
+    "tank": {
+      "id": "tank",
+      "name": "Танк",
+      "hp": 180,
+      "speedMultiplier": 0.7,
+      "hitboxRadiusPx": 28,
+      "size": "large",
+      "role": "Живучий"
+    }
+  },
+
+  "weapons": {
+    "machinegun": {
+      "id": "machinegun",
+      "name": "Пулемёт",
+      "damage": 6,
+      "fireRatePerSec": 10,
+      "rangePx": 420,
+      "projectileSpeedPxPerSec": 900,
+      "type": "projectile",
+      "notes": "Стабильный DPS, без сплэша"
+    },
+    "laser": {
+      "id": "laser",
+      "name": "Лазер",
+      "damage": 14,
+      "fireRatePerSec": 2.2,
+      "effectiveFireRatePerSec": 1.9,
+      "rangePx": 620,
+      "type": "raycast",
+      "telegraphSec": 0.13,
+      "beamVfxDurationSec": 0.15,
+      "beamHitWidthPx": 8,
+      "notes": "Raycast в момент выстрела + VFX-луч. Препятствия блокируют."
+    },
+    "rockets": {
+      "id": "rockets",
+      "name": "Ракеты",
+      "damage": 28,
+      "fireRatePerSec": 0.75,
+      "rangePx": 580,
+      "projectileSpeedPxPerSec": 320,
+      "type": "projectile",
+      "splash": {
+        "radiusPx": 90,
+        "falloff": 0.5
+      },
+      "notes": "Медленный снаряд, взрыв со сплэшем"
+    },
+    "plasma": {
+      "id": "plasma",
+      "name": "Плазма",
+      "damage": 18,
+      "fireRatePerSec": 1.4,
+      "rangePx": 480,
+      "projectileSpeedPxPerSec": 480,
+      "type": "projectile",
+      "splash": {
+        "radiusPx": 55,
+        "falloff": 0.35
+      },
+      "notes": "Средний снаряд, небольшой сплэш"
+    },
+    "shotgun": {
+      "id": "shotgun",
+      "name": "Картечь",
+      "pelletDamage": 5,
+      "pelletCount": 5,
+      "fireRatePerSec": 1.1,
+      "rangePx": 200,
+      "effectiveRangePx": 120,
+      "projectileSpeedPxPerSec": 850,
+      "coneAngleDeg": 52,
+      "falloffBeyondEffective": 0.3,
+      "type": "projectile_cone",
+      "notes": "Конус, силён вблизи, слаб на дистанции"
+    }
+  },
+
+  "personalities": {
+    "berserk": { "id": "berserk", "name": "Берсерк" },
+    "hunter": { "id": "hunter", "name": "Охотник" },
+    "sniper": { "id": "sniper", "name": "Снайпер" },
+    "tank": { "id": "tank", "name": "Танк" },
+    "coward": { "id": "coward", "name": "Трус" },
+    "kamikaze": { "id": "kamikaze", "name": "Камикадзе" }
+  },
+
+  "timings": {
+    "respawnSec": 5,
+    "invulnerabilityAfterRespawnSec": 1.8,
+    "overload": {
+      "durationSec": 4,
+      "cooldownSec": 28,
+      "speedBonus": 0.4,
+      "fireRateBonus": 0.5,
+      "projectileSpeedBonus": 0.2
+    },
+    "ult": {
+      "cooldownSec": 80
+    }
+  },
+
+  "ults": {
+    "berserk": {
+      "personalityId": "berserk",
+      "name": "Рывок",
+      "durationSec": 2.5,
+      "dashDurationSec": 2.2,
+      "nearRadiusPx": 120,
+      "damageBonusNear": 0.8,
+      "knockback": true
+    },
+    "hunter": {
+      "personalityId": "hunter",
+      "name": "Добивание",
+      "durationSec": 4,
+      "woundedPriorityAbsolute": true,
+      "woundedThresholdHpPercent": 0.5,
+      "damageBonusVsWounded": 0.6,
+      "damageBonusVsWoundedDuringOverload": 0.4
+    },
+    "sniper": {
+      "personalityId": "sniper",
+      "name": "Пробивающий выстрел",
+      "type": "instant",
+      "damageMin": 55,
+      "damageMax": 65,
+      "telegraphSec": 0.25,
+      "piercesOneTarget": true,
+      "piercesShield": false
+    },
+    "tank": {
+      "personalityId": "tank",
+      "name": "Щит",
+      "maxDurationSec": 3.5,
+      "absorbDamage": 90
+    },
+    "coward": {
+      "personalityId": "coward",
+      "name": "Паника",
+      "durationSec": 3,
+      "speedBonus": 0.7,
+      "fireRateBonusSmall": 0.2,
+      "instantKnockback": true
+    },
+    "kamikaze": {
+      "personalityId": "kamikaze",
+      "name": "Детонация",
+      "type": "instant",
+      "telegraphSec": 0.8,
+      "slowDuringTelegraph": 0.3,
+      "explosionRadiusMultiplier": 1.8,
+      "damageCenterMin": 70,
+      "damageCenterMax": 85,
+      "killsSelf": true,
+      "canActivateDuringInvulnerability": true,
+      "damagesSelfThroughInvulnerability": true
+    }
+  },
+
+  "respawn": {
+    "mode": "away_from_crowd_and_killer",
+    "minEnemyDistancePx": 350,
+    "avoidKillerSectorDeg": 60,
+    "spawnEdge": "oval_perimeter"
+  },
+
+  "ai": {
+    "turnToTargetSec": { "drone": 0.15, "mech": 0.2, "tank": 0.25 },
+    "rocketLeadTimeSec": 0.3,
+    "tankRetreatHpPercent": 0.35,
+    "tankReturnHpPercent": 0.55,
+    "coward": {
+      "optimalRangePercent": 0.78,
+      "burstShots": 3,
+      "turnDeg": 160,
+      "retreatDurationSec": 1.3,
+      "aggressionCooldownSec": 1.5,
+      "crowdAvoidRadiusPx": 200,
+      "crowdAvoidCount": 3
+    }
+  },
+
+  "leaderboard": {
+    "modes": ["kills", "streak", "lifetime", "combo"],
+    "comboFormula": "totalKills * 2 + bestStreak * 5 + floor(currentLifeTimeSec / 10)"
+  },
+
+  "stackingRules": {
+    "overloadAndHunterUlt": {
+      "woundedDamageBonusDuringBoth": 0.4,
+      "note": "Приоритет раненых и скорострельность работают полностью. Ульты снайпера/камикадзе/щит не усиливаются перегрузкой."
+    }
+  }
+}
